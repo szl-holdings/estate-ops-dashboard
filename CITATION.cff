@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata in this file."
+title: "estate-ops-dashboard"
+abstract: "Source mirror of HF Space SZLHOLDINGS/estate-ops-dashboard (estate GitHub/HF alignment 2026-12-13)"
+type: software
+authors:
+  - name: "SZL Holdings"
+repository-code: "https://github.com/szl-holdings/estate-ops-dashboard"
