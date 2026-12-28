@@ -1,9 +1,11 @@
 import json
+import threading
 import unittest
 from unittest.mock import patch
 from datetime import datetime, timezone, timedelta
 from email.message import Message
 from email.utils import format_datetime
+from io import BytesIO
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, parse_qs
 from wsgiref.util import setup_testing_defaults
@@ -27,6 +29,198 @@ def transport(url, timeout):
     if kind == "models":
         return ([row(f"model-{i}") for i in range(16,25)],"") if cursor else ([row(f"model-{i}") for i in range(16)],link(kind,"second"))
     return [row(kind+"-0")],""
+
+
+URL = "https://huggingface.co/api/models?" + urlencode(params("models"))
+
+
+class TestFetchDeadline(unittest.TestCase):
+    def test_expired_read_is_never_cached_and_slot_recovers(self):
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+        outcome, workers, requests, transports = [], [], [], []
+
+        class Response:
+            status = 200
+            headers = Message()
+            headers["Content-Type"] = "application/json"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                closed.set()
+
+            def read(self, _):
+                # Support the former blocking read as well as read1, so the
+                # fixture measures caller return rather than mock API mismatch.
+                workers.append(threading.current_thread())
+                entered.set()
+                release.wait(10)
+                return b'[]'
+
+            def read1(self, _):
+                if not workers:
+                    workers.append(threading.current_thread())
+                    return b'[]'
+                entered.set()
+                release.wait(10)
+                return b''
+
+        class Opener:
+            def open(self, *_args, **_kwargs):
+                requests.append(1)
+                if len(requests) != 1:
+                    raise AssertionError("second network request while first worker is blocked")
+                return Response()
+
+        clock = [0]
+        cache = Cache(lambda: snapshot(transport, NOW), lambda: clock[0])
+        self.assertEqual(cache.get()["state"], "COMPLETE")
+        clock[0] = TTL
+
+        def bounded_fetch(url, timeout):
+            transports.append(url)
+            return fetch(url, min(timeout, 1))
+
+        cache.collector = lambda: snapshot(bounded_fetch, NOW)
+
+        with patch("python_dashboard.build_opener", return_value=Opener()):
+            caller = threading.Thread(target=lambda: outcome.append(cache.get()), daemon=True)
+            caller.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                caller.join(3)
+                self.assertFalse(caller.is_alive(), "caller did not return on its deadline")
+                self.assertEqual(len(outcome), 1)
+                self.assertEqual(outcome[0]["state"], "PARTIAL")
+                self.assertEqual(outcome[0]["counts"]["models"]["reason"], "TIME_BUDGET")
+                for kind in ("datasets", "spaces"):
+                    self.assertEqual(outcome[0]["counts"][kind]["reason"], "UPSTREAM_STOP")
+                self.assertEqual(transports, [URL])
+                self.assertTrue(all(v["count"] is None for v in outcome[0]["counts"].values()))
+                self.assertEqual(outcome[0]["latest_models"], [])
+                self.assertEqual(cache.get(refresh=False)["state"], "PARTIAL")
+                app = make_app(cache)
+                environ = {}
+                setup_testing_defaults(environ)
+                environ.update(PATH_INFO="/readyz", REQUEST_METHOD="GET")
+                statuses = []
+                b"".join(app(environ, lambda status, _headers: statuses.append(status)))
+                self.assertEqual(statuses, ["503 Service Unavailable"])
+                self.assertFalse(closed.is_set())
+                # A concurrent observation likewise stops at the busy slot,
+                # without trying any other kind even if the worker later exits.
+                held, _ = snapshot(bounded_fetch, NOW)
+                self.assertEqual(held["counts"]["models"]["reason"], "UPSTREAM_BUSY")
+                for kind in ("datasets", "spaces"):
+                    self.assertEqual(held["counts"][kind]["reason"], "UPSTREAM_STOP")
+                self.assertEqual(transports, [URL, URL])
+                self.assertEqual(requests, [1])
+            finally:
+                release.set()
+                caller.join(3)
+                for worker in workers:
+                    worker.join(3)
+            self.assertTrue(closed.is_set())
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+
+        # The worker's late result cannot replace the cached partial outcome.
+        self.assertIs(cache.get(), outcome[0])
+        clock[0] = 2 * TTL
+        with patch("python_dashboard._fetch_blocking", return_value=([], "")):
+            refreshed = cache.get()
+            self.assertEqual(refreshed["state"], "COMPLETE")
+            self.assertTrue(all(v["count"] == 0 for v in refreshed["counts"].values()))
+
+    def test_expired_opener_builder_cannot_start_a_request(self):
+        entered, release = threading.Event(), threading.Event()
+        workers, calls, outcome = [], [], []
+
+        class Opener:
+            def open(self, *_args, **_kwargs):
+                calls.append(1)
+                raise AssertionError("expired builder started a request")
+
+        def delayed_builder(*_args):
+            workers.append(threading.current_thread())
+            entered.set()
+            release.wait(10)
+            return Opener()
+
+        def caller():
+            try:
+                outcome.append(fetch(URL, 1))
+            except Unavailable as error:
+                outcome.append(error.reason)
+
+        with patch("python_dashboard.build_opener", side_effect=delayed_builder):
+            thread = threading.Thread(target=caller, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                thread.join(3)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(outcome, ["TIME_BUDGET"])
+            finally:
+                release.set()
+                thread.join(3)
+                for worker in workers:
+                    worker.join(3)
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            self.assertEqual(calls, [])
+
+    def test_worker_preserves_throttle_hold_and_closes_error_body(self):
+        headers, body = Message(), BytesIO(b"")
+        headers["Retry-After"] = "120"
+        error = HTTPError(URL, 429, "Too Many Requests", headers, body)
+        with patch("python_dashboard.build_opener") as opener:
+            opener.return_value.open.side_effect = error
+            with self.assertRaisesRegex(Unavailable, "HTTP_429") as result:
+                fetch(URL, 2)
+        self.assertEqual(result.exception.retry_after, 120)
+        self.assertTrue(result.exception.stop)
+        self.assertTrue(body.closed)
+
+    def test_worker_reads_complete_bounded_response_and_closes_body(self):
+        class Response(BytesIO):
+            status = 200
+            headers = Message()
+            headers["Content-Type"] = "application/json"
+            headers["Link"] = link("models", "next")
+
+        body = Response(b'[]')
+        with patch("python_dashboard.build_opener") as opener:
+            opener.return_value.open.return_value = body
+            self.assertEqual(fetch(URL, 2), ([], link("models", "next")))
+            self.assertGreater(opener.return_value.open.call_args.kwargs["timeout"], 0)
+            self.assertLessEqual(opener.return_value.open.call_args.kwargs["timeout"], 2)
+        self.assertTrue(body.closed)
+        body = Response(b'[{}]')
+        with patch("python_dashboard.build_opener") as opener, patch("python_dashboard.MAX_BYTES", 3):
+            opener.return_value.open.return_value = body
+            with self.assertRaisesRegex(Unavailable, "BODY_LIMIT"):
+                fetch(URL, 2)
+        self.assertTrue(body.closed)
+
+    def test_worker_start_failure_does_not_poison_slot(self):
+        with patch("python_dashboard.threading.Thread") as thread:
+            thread.return_value.start.side_effect = RuntimeError("worker start failed")
+            with self.assertRaisesRegex(Unavailable, "TRANSPORT_OR_JSON_ERROR"):
+                fetch(URL, 2)
+        with patch("python_dashboard._fetch_blocking", return_value=([], "")):
+            self.assertEqual(fetch(URL, 2), ([], ""))
+
+    def test_final_page_validation_outside_budget_is_not_complete(self):
+        clock = [10]
+
+        def final_link(_kind, _header):
+            clock[0] = 12
+            return None
+
+        with patch("python_dashboard.time.monotonic", side_effect=lambda: clock[0]), \
+                patch("python_dashboard.next_link", side_effect=final_link):
+            with self.assertRaisesRegex(Unavailable, "TIME_BUDGET"):
+                collect_kind("models", lambda _url, _timeout: ([row("a")], ""), 11)
 
 class TestInventory(unittest.TestCase):
     def test_all_pages_and_full_window(self):
@@ -57,6 +251,8 @@ class TestInventory(unittest.TestCase):
         v,_=snapshot(bad,NOW)
         self.assertEqual(v["counts"]["models"]["state"],"UNKNOWN")
         self.assertIsNone(v["counts"]["models"]["count"])
+        self.assertEqual(v["counts"]["datasets"]["state"], "OBSERVED")
+        self.assertEqual(v["counts"]["spaces"]["state"], "OBSERVED")
         self.assertEqual(v["state"],"PARTIAL")
 
     def test_throttle_stops_all_further_calls(self):
@@ -205,11 +401,13 @@ class TestHTTP(unittest.TestCase):
         clock = [0]
         headers = Message()
         headers["Retry-After"] = format_datetime(NOW + timedelta(seconds=120), usegmt=True)
-        error = HTTPError("https://huggingface.co/api/models", 429, "rate limited", headers, None)
+        def rate_limit(*_args, **_kwargs):
+            # Each HTTP response is independently owned and closed by fetch.
+            raise HTTPError("https://huggingface.co/api/models", 429, "rate limited", headers, BytesIO(b""))
         app = make_app(Cache(lambda: snapshot(fetch, NOW), lambda: clock[0]))
         with patch("python_dashboard.build_opener") as opener, \
                 patch("python_dashboard.datetime", wraps=datetime) as wall:
-            opener.return_value.open.side_effect = error
+            opener.return_value.open.side_effect = rate_limit
             wall.now.return_value = NOW
             first = self.request(app, "/api/snapshot")
             self.assertEqual(first["status"], "503 Service Unavailable")

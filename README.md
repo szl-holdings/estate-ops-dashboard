@@ -48,6 +48,17 @@ The collector refuses ambiguous JSON and a page received after
 the overall observation budget. Undated records make the model ordering
 and 24-hour update count incomplete.
 
+The caller waits at most eight seconds per provider fetch within the
+35-second observation budget. DNS, response headers and body reads occupy one
+process-local daemon worker slot. A timed-out caller discards the late result;
+further fetches report `UPSTREAM_BUSY` until that slot's I/O unwinds. Python
+cannot forcibly cancel a blocked syscall, so a permanently stuck worker
+fails closed rather than spawning unlimited upstream requests. Timeout and
+busy states stop the remaining kinds in that observation (without changing
+ordinary non-throttling HTTP error handling), so an unseen late upstream
+response cannot lead to new requests within that refresh. Production
+supervision and worker recovery remain separate runtime qualification gates.
+
 Run `python -B -m unittest discover -s tests -q` (also with `-O`).
 The standard-library server is for local verification. This candidate
 does not change the Hub SDK, deployment, or production runner.

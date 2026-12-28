@@ -20,6 +20,7 @@ MAX_PAGES = 20
 MAX_BYTES = 8 * 1024 * 1024
 TTL = 60
 REQUEST_BUDGET = 35
+_FETCH_SLOT = threading.Lock()
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}\Z")
 _DAY = r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
 _LONG_DAY = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
@@ -98,22 +99,79 @@ def retry_after_seconds(value, now=None):
 
 
 def fetch(url, timeout):
-    """No caller-supplied URLs, Hub credentials or redirects; use runtime egress configuration."""
-    opener = build_opener(ProxyHandler(), NoRedirect())
+    """Fixed public GET with a bounded caller-side elapsed-time deadline.
+
+    urllib's timeout applies to individual socket operations. A worker that
+    outlives its caller keeps the single process-local slot until I/O unwinds;
+    its result cannot amend the returned observation or its cache.
+    """
+    deadline = time.monotonic() + timeout
+    if timeout <= 0:
+        raise Unavailable("TIME_BUDGET", stop=True)
+    if not _FETCH_SLOT.acquire(blocking=False):
+        raise Unavailable("UPSTREAM_BUSY", stop=True)
+
+    outcome = []
+
+    def run():
+        try:
+            outcome.append((True, _fetch_blocking(url, deadline)))
+        except Exception as error:
+            outcome.append((False, error))
+        finally:
+            _FETCH_SLOT.release()
+
+    try:
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+    except RuntimeError:
+        _FETCH_SLOT.release()
+        raise Unavailable("TRANSPORT_OR_JSON_ERROR") from None
+    worker.join(max(0, deadline - time.monotonic()))
+    if worker.is_alive() or time.monotonic() >= deadline:
+        raise Unavailable("TIME_BUDGET", stop=True)
+    if not outcome:
+        raise Unavailable("TRANSPORT_OR_JSON_ERROR")
+    success, value = outcome[0]
+    if not success:
+        raise value
+    return value
+
+
+def _fetch_blocking(url, deadline):
+    """No caller-supplied URLs, Hub credentials or redirects; runtime egress only."""
     request = Request(url, headers={"Accept": "application/json", "User-Agent": "SZL-Estate-Public-Inventory/1"})
     try:
-        with opener.open(request, timeout=timeout) as response:
+        if time.monotonic() >= deadline:
+            raise Unavailable("TIME_BUDGET", stop=True)
+        opener = build_opener(ProxyHandler(), NoRedirect())
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Unavailable("TIME_BUDGET", stop=True)
+        with opener.open(request, timeout=remaining) as response:
+            if time.monotonic() >= deadline:
+                raise Unavailable("TIME_BUDGET", stop=True)
             if response.status != 200 or response.headers.get_content_type() != "application/json":
                 raise Unavailable("INVALID_HTTP_OR_MIME")
-            raw = response.read(MAX_BYTES + 1)
-            if len(raw) > MAX_BYTES:
-                raise Unavailable("BODY_LIMIT")
+            raw = bytearray()
+            while True:
+                if time.monotonic() >= deadline:
+                    raise Unavailable("TIME_BUDGET", stop=True)
+                chunk = response.read1(min(65536, MAX_BYTES + 1 - len(raw)))
+                if time.monotonic() >= deadline:
+                    raise Unavailable("TIME_BUDGET", stop=True)
+                raw.extend(chunk)
+                if len(raw) > MAX_BYTES:
+                    raise Unavailable("BODY_LIMIT")
+                if not chunk:
+                    break
             return decode_inventory(raw), response.headers.get("Link", "")
     except HTTPError as error:
-        retry = error.headers.get("Retry-After", "")
-        # Never retry a throttled request within this refresh.
-        wait = retry_after_seconds(retry)
-        raise Unavailable(f"HTTP_{error.code}", wait, error.code in (403, 429)) from None
+        with error:
+            retry = error.headers.get("Retry-After", "")
+            # Never retry a throttled request within this refresh.
+            wait = retry_after_seconds(retry)
+            raise Unavailable(f"HTTP_{error.code}", wait, error.code in (403, 429)) from None
     except (URLError, TimeoutError, OSError, UnicodeError, ValueError, RecursionError):
         raise Unavailable("TRANSPORT_OR_JSON_ERROR") from None
 
@@ -181,13 +239,13 @@ def collect_kind(kind, transport, deadline):
     for page in range(MAX_PAGES):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise Unavailable("TIME_BUDGET")
+            raise Unavailable("TIME_BUDGET", stop=True)
         if url in visited:
             raise Unavailable("PAGINATION_LOOP")
         visited.add(url)
         payload, header = transport(url, min(8, remaining))
         if time.monotonic() >= deadline:
-            raise Unavailable("TIME_BUDGET")
+            raise Unavailable("TIME_BUDGET", stop=True)
         if not isinstance(payload, list) or len(payload) > PAGE_SIZE:
             raise Unavailable("INVALID_PAGE")
         for row in payload:
@@ -204,6 +262,8 @@ def collect_kind(kind, transport, deadline):
                          "modified": parse_time(row.get("lastModified"))}
         url = next_link(kind, header)
         if url is None:
+            if time.monotonic() >= deadline:
+                raise Unavailable("TIME_BUDGET", stop=True)
             return list(rows.values()), page + 1
         if not payload:
             raise Unavailable("EMPTY_PAGE_WITH_CURSOR")
