@@ -2,10 +2,14 @@ import json
 import unittest
 from unittest.mock import patch
 from datetime import datetime, timezone, timedelta
+from email.message import Message
+from email.utils import format_datetime
+from urllib.error import HTTPError
 from urllib.parse import urlsplit, parse_qs
 from wsgiref.util import setup_testing_defaults
 from python_dashboard import (Cache, ORG, KINDS, Unavailable, checked_url, next_link,
-                              params, snapshot, collect_kind, make_app, render)
+                              params, snapshot, collect_kind, make_app, render,
+                              fetch, retry_after_seconds, TTL)
 from time import monotonic
 from urllib.parse import urlencode
 
@@ -64,6 +68,37 @@ class TestInventory(unittest.TestCase):
         self.assertEqual(len(calls),1)
         self.assertEqual(wait,120)
         self.assertIsNone(v["counts"]["datasets"]["count"])
+
+    def test_retry_after_delta_and_http_date(self):
+        future = format_datetime(NOW + timedelta(seconds=121), usegmt=True)
+        past = format_datetime(NOW - timedelta(seconds=1), usegmt=True)
+        for value, expected in (("120", 120), ("0", 0), (" \t120\t ", 120),
+                                (future, 121), (past, 0),
+                                (format_datetime(NOW, usegmt=True), 0)):
+            with self.subTest(value=value):
+                self.assertEqual(retry_after_seconds(value, NOW), expected)
+        self.assertEqual(retry_after_seconds(future, NOW + timedelta(microseconds=1)), 121)
+        offset = timezone(timedelta(hours=-5))
+        self.assertEqual(retry_after_seconds(future, NOW.astimezone(offset)), 121)
+
+    def test_retry_after_obsolete_http_dates(self):
+        # Legacy HTTP-date forms are GMT too, including timezone-less asctime.
+        self.assertEqual(retry_after_seconds("Thursday, 24-Dec-26 20:02:00 GMT", NOW), 120)
+        self.assertEqual(retry_after_seconds("Thu Dec 24 20:02:00 2026", NOW), 120)
+        nov = datetime(2026, 11, 6, 8, 49, 0, tzinfo=timezone.utc)
+        self.assertEqual(retry_after_seconds("Fri Nov  6 08:49:37 2026", nov), 37)
+        # Two-digit years are relative to current time, not email's fixed pivot.
+        target = datetime(2069, 11, 18, tzinfo=timezone.utc)
+        self.assertEqual(retry_after_seconds("Monday, 18-Nov-69 00:00:00 GMT", NOW),
+                         int((target - NOW).total_seconds()))
+        self.assertEqual(retry_after_seconds("Friday, 25-Dec-76 20:00:00 GMT", NOW), 0)
+
+    def test_malformed_retry_after_falls_back_to_ttl(self):
+        for value in (None, "", "-1", "1.5", "１２", "1" * 12, " " * 129,
+                      "Thu, 32 Dec 2026 20:00:00 GMT", "Thu, 24 Dec 2026 20:00:00 EST",
+                      "Thu, 24 Dec 2026 20:00:00 GMT junk", "120\r\n", "120, 121"):
+            with self.subTest(value=value):
+                self.assertEqual(retry_after_seconds(value, NOW), TTL)
 
     def test_missing_timestamp_unknown_24h(self):
         def f(url,t):
@@ -164,6 +199,36 @@ class TestHTTP(unittest.TestCase):
         clock[0] = 120
         self.request(app, "/api/snapshot")
         self.assertEqual(len(calls), 2)
+
+    def test_http_date_throttle_respects_hold_and_expires_snapshot(self):
+        # Exercise the actual HTTPError -> snapshot -> Cache -> WSGI path.
+        clock = [0]
+        headers = Message()
+        headers["Retry-After"] = format_datetime(NOW + timedelta(seconds=120), usegmt=True)
+        error = HTTPError("https://huggingface.co/api/models", 429, "rate limited", headers, None)
+        app = make_app(Cache(lambda: snapshot(fetch, NOW), lambda: clock[0]))
+        with patch("python_dashboard.build_opener") as opener, \
+                patch("python_dashboard.datetime", wraps=datetime) as wall:
+            opener.return_value.open.side_effect = error
+            wall.now.return_value = NOW
+            first = self.request(app, "/api/snapshot")
+            self.assertEqual(first["status"], "503 Service Unavailable")
+            count = json.loads(first["body"])["counts"]
+            self.assertEqual(count["models"]["reason"], "HTTP_429")
+            self.assertEqual(count["datasets"]["reason"], "UPSTREAM_STOP")
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            clock[0] = 60
+            wall.now.return_value = NOW + timedelta(days=1)
+            later = self.request(app, "/api/snapshot")
+            self.assertEqual(json.loads(later["body"])["state"], "UNKNOWN")
+            self.assertEqual(later["status"], "503 Service Unavailable")
+            self.assertEqual(self.request(app, "/readyz")["status"], "503 Service Unavailable")
+            clock[0] = 119.99
+            self.assertEqual(json.loads(self.request(app, "/api/snapshot")["body"])["state"], "UNKNOWN")
+            self.assertEqual(opener.return_value.open.call_count, 1)
+            clock[0] = 120
+            self.assertEqual(json.loads(self.request(app, "/api/snapshot")["body"])["state"], "PARTIAL")
+            self.assertEqual(opener.return_value.open.call_count, 2)
 
     def test_partial_list_is_labelled(self):
         obj = {"state":"PARTIAL", "counts":{}, "latest_models":[],

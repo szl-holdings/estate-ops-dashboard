@@ -38,8 +38,13 @@ and open http://127.0.0.1:8000/. The process health endpoint is
 return HTTP 503 with their evidence state and time window.
 
 A provider retry hold is respected independently from the 60-second local
-snapshot lifetime. Expired data reports UNKNOWN until the next permitted
-refresh. The collector refuses ambiguous JSON and a page received after
+snapshot lifetime. `Retry-After` accepts bounded decimal seconds or a valid
+UTC HTTP-date (including the legacy HTTP-date forms); invalid values fall back
+to 60 seconds. Past dates cannot produce a negative hold, and a longer
+provider hold is not shortened to the snapshot lifetime. Expired data reports
+UNKNOWN until the next permitted refresh. Date conversion uses the local UTC
+clock when receiving the header; hold scheduling uses the monotonic clock.
+The collector refuses ambiguous JSON and a page received after
 the overall observation budget. Undated records make the model ordering
 and 24-hour update count incomplete.
 
