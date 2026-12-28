@@ -3,6 +3,7 @@ from datetime import datetime, timezone, timedelta
 from hashlib import sha256
 from html import escape
 import json
+import math
 import re
 import threading
 import time
@@ -32,6 +33,24 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def decode_inventory(raw):
+    """Accept a single UTF-8 JSON representation with finite numeric fields."""
+    def unique(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("duplicate JSON member")
+        return data
+
+    def finite(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("non-finite JSON number")
+        return value
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                      parse_float=finite, parse_constant=finite)
+
+
 def fetch(url, timeout):
     """No caller-supplied URLs, Hub credentials or redirects; use runtime egress configuration."""
     opener = build_opener(ProxyHandler(), NoRedirect())
@@ -43,7 +62,7 @@ def fetch(url, timeout):
             raw = response.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:
                 raise Unavailable("BODY_LIMIT")
-            return json.loads(raw), response.headers.get("Link", "")
+            return decode_inventory(raw), response.headers.get("Link", "")
     except HTTPError as error:
         retry = error.headers.get("Retry-After", "")
         # Never retry a throttled request within this refresh.
@@ -121,6 +140,8 @@ def collect_kind(kind, transport, deadline):
             raise Unavailable("PAGINATION_LOOP")
         visited.add(url)
         payload, header = transport(url, min(8, remaining))
+        if time.monotonic() >= deadline:
+            raise Unavailable("TIME_BUDGET")
         if not isinstance(payload, list) or len(payload) > PAGE_SIZE:
             raise Unavailable("INVALID_PAGE")
         for row in payload:
@@ -184,19 +205,25 @@ class Cache:
     def __init__(self, collector=snapshot, clock=time.monotonic):
         self.collector, self.clock = collector, clock
         self.lock, self.value, self.until = threading.Lock(), None, 0
+        self.retry_at = 0
 
     def get(self, refresh=True):
         now = self.clock()
         if self.value is not None and now < self.until:
             return self.value
-        if not refresh or not self.lock.acquire(blocking=False):
+        if not refresh or now < self.retry_at or not self.lock.acquire(blocking=False):
             return None
         try:
-            if self.value is not None and self.clock() < self.until:
+            now = self.clock()
+            if self.value is not None and now < self.until:
                 return self.value
+            if now < self.retry_at:
+                return None
             value, retry = self.collector()
+            finished = self.clock()
             self.value = value
-            self.until = self.clock() + max(TTL, retry)
+            self.until = finished + TTL
+            self.retry_at = finished + max(TTL, retry)
             return value
         finally:
             self.lock.release()
@@ -213,8 +240,10 @@ def render(value):
     data = value or {"state": "UNKNOWN", "counts": {}, "latest_models": []}
     cards = "".join(f'<article class="card"><h2>{kind.title()}</h2><p class="number">{display(data["counts"].get(kind, {}).get("count"))}</p><p>{display(data["counts"].get(kind, {}).get("reason",data["counts"].get(kind, {}).get("state")))}</p></article>' for kind in KINDS)
     cards += f'<article class="card"><h2>Updated in 24h</h2><p class="number">{display(data.get("models_updated_24h"))}</p></article>'
+    ordering = "" if data.get("latest_models_complete") is True else (
+        '<p role="status">Model ordering incomplete. Only valid dated observations are shown.</p>')
     rows = "".join(f'<tr><th scope="row">{escape(x["id"])}</th><td>{display(x["likes"])}</td><td>{display(x["downloads"])}</td><td>{display(x["modified"])}</td></tr>' for x in data["latest_models"])
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SZL public estate observatory</title><link rel="stylesheet" href="/style.css"></head><body><main><h1>SZL public estate observatory</h1><p class="muted">Public Hugging Face listings · not the authenticated estate inventory</p><p role="status">Evidence state: {display(data["state"])} · observed {display(data.get("observed_until"))}</p><div class="cards">{cards}</div><p>Source: <a href="https://huggingface.co/SZLHOLDINGS">SZLHOLDINGS</a>. Counts are observed listing membership, not training, unique users or revenue. Snapshot listing is not atomic.</p><div class="scroll"><table><caption>Latest observed models (up to 15; 24h metric uses all complete dated listings)</caption><thead><tr><th scope="col">Model</th><th scope="col">Likes</th><th scope="col">Downloads</th><th scope="col">Modified UTC</th></tr></thead><tbody>{rows}</tbody></table></div><p><a href="/api/snapshot">JSON evidence</a> · Digest: {display(data.get("snapshot_sha256"))}</p></main></body></html>""".encode()
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SZL public estate observatory</title><link rel="stylesheet" href="/style.css"></head><body><main><h1>SZL public estate observatory</h1><p class="muted">Public Hugging Face listings · not the authenticated estate inventory</p><p role="status">Evidence state: {display(data["state"])} · observed {display(data.get("observed_until"))}</p><div class="cards">{cards}</div><p>Source: <a href="https://huggingface.co/SZLHOLDINGS">SZLHOLDINGS</a>. Counts are observed listing membership, not training, unique users or revenue. Snapshot listing is not atomic.</p>{ordering}<div class="scroll"><table><caption>Latest observed models (up to 15; 24h metric uses all complete dated listings)</caption><thead><tr><th scope="col">Model</th><th scope="col">Likes</th><th scope="col">Downloads</th><th scope="col">Modified UTC</th></tr></thead><tbody>{rows}</tbody></table></div><p><a href="/api/snapshot">JSON evidence</a> · Digest: {display(data.get("snapshot_sha256"))}</p></main></body></html>""".encode()
 
 
 def make_app(cache=None):

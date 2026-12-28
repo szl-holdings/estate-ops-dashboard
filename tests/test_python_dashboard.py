@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlsplit, parse_qs
 from wsgiref.util import setup_testing_defaults
@@ -31,6 +32,19 @@ class TestInventory(unittest.TestCase):
         self.assertEqual(len(v["latest_models"]),15)
         self.assertEqual(v["state"],"COMPLETE")
         self.assertEqual(len(v["snapshot_sha256"]),64)
+
+    def test_response_finishing_after_budget_is_not_complete(self):
+        with patch("python_dashboard.time.monotonic", side_effect=[0, 2]):
+            with self.assertRaisesRegex(Unavailable, "TIME_BUDGET"):
+                collect_kind("models", lambda url, timeout: ([row("a")], ""), 1)
+
+    def test_provider_body_ambiguous_json_rejected(self):
+        from python_dashboard import decode_inventory
+        for data in (b'{"id":"one","id":"two"}', b'{"number":NaN}',
+                     b'{"number":1e1000}', '[{}]'.encode("utf-16")):
+            with self.subTest(data=data), self.assertRaises((ValueError, UnicodeError)):
+                decode_inventory(data)
+        self.assertEqual(decode_inventory(b'[{"id":"ok"}]'), [{"id": "ok"}])
 
     def test_provider_error_not_zero(self):
         def bad(url,t):
@@ -132,6 +146,29 @@ class TestHTTP(unittest.TestCase):
         self.assertEqual(self.request(app,"/readyz")["status"],"503 Service Unavailable")
         p=make_app(Cache(lambda:({"state":"PARTIAL","counts":{},"latest_models":[]},0)))
         self.assertEqual(self.request(p,"/api/snapshot")["status"],"503 Service Unavailable")
+
+    def test_retry_hold_does_not_extend_snapshot_freshness(self):
+        clock = [0]
+        calls = []
+        def collector():
+            calls.append(1)
+            return {"state":"PARTIAL", "counts":{}, "latest_models":[]}, 120
+        app = make_app(Cache(collector, lambda: clock[0]))
+        first = self.request(app, "/api/snapshot")
+        self.assertEqual(json.loads(first["body"])["state"], "PARTIAL")
+        clock[0] = 61
+        later = self.request(app, "/api/snapshot")
+        self.assertEqual(json.loads(later["body"])["state"], "UNKNOWN")
+        self.assertEqual(later["status"], "503 Service Unavailable")
+        self.assertEqual(len(calls), 1)
+        clock[0] = 120
+        self.request(app, "/api/snapshot")
+        self.assertEqual(len(calls), 2)
+
+    def test_partial_list_is_labelled(self):
+        obj = {"state":"PARTIAL", "counts":{}, "latest_models":[],
+               "latest_models_complete":False}
+        self.assertIn(b"Model ordering incomplete", render(obj))
 
     def test_escape_defense_in_depth(self):
         body=render({"state":"COMPLETE","counts":{},"latest_models":[{"id":"<script>alert(1)</script>","likes":None,"downloads":None,"modified":None}]})
