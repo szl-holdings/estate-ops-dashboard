@@ -1,21 +1,65 @@
-<!doctype html><html><head><meta charset="utf-8"><title>SZL Estate Ops Dashboard</title><style>body{font-family:system-ui;background:#0b0e14;color:#e6e9ef;margin:0;padding:24px}.cards{display:flex;gap:16px;flex-wrap:wrap}.card{background:#141926;border:1px solid #232a3a;border-radius:12px;padding:16px;min-width:170px}.num{font-size:32px;font-weight:700;color:#7ee0a3}h1{font-size:22px}table{border-collapse:collapse;width:100%;margin-top:18px}td,th{padding:6px 10px;border-bottom:1px solid #232a3a;text-align:left;font-size:13px}.muted{color:#8b93a7}</style></head><body>
-<h1>SZL Holdings estate ops dashboard <span class="muted">live HF API, static space</span></h1>
-<div class="cards">
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SZL Estate Ops Dashboard</title><style>body{font-family:system-ui;background:#0b0e14;color:#e6e9ef;margin:0;padding:24px}.cards{display:flex;gap:16px;flex-wrap:wrap}.card{background:#141926;border:1px solid #232a3a;border-radius:12px;padding:16px;min-width:170px}.num{font-size:32px;font-weight:700;color:#7ee0a3}h1{font-size:22px}table{border-collapse:collapse;width:100%;margin-top:18px}td,th{padding:6px 10px;border-bottom:1px solid #232a3a;text-align:left;font-size:13px}.muted{color:#8b93a7}
+*{box-sizing:border-box}body{padding:clamp(12px,2vw,32px);max-width:1600px;margin:auto}h1{overflow-wrap:anywhere;line-height:1.3}h1 .muted{display:block;font-size:14px;margin-top:8px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:12px}.card{min-width:0;padding:16px}.table-region{max-width:100%;overflow-x:auto;overscroll-behavior-inline:contain;border:1px solid #232a3a;border-radius:12px;margin-top:12px}.table-region:focus-visible{outline:2px solid #7ee0a3;outline-offset:2px}table{margin-top:0;min-width:540px}th,td{padding:10px;overflow-wrap:anywhere}th:first-child,td:first-child{min-width:160px;max-width:360px}.table-help{font-size:14px;line-height:1.5}nav a{color:#7ee0a3;display:inline-block;padding:12px;min-height:44px}a:focus-visible{outline:2px solid #7ee0a3}@media(max-width:420px){.num{font-size:26px}h1{font-size:20px}}@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+.num{overflow-wrap:anywhere}.num.unknown{font-size:22px;color:#e6c07a}
+</style></head><body>
+<h1>SZL Holdings estate ops dashboard <span class="muted">Public Hub listing observations, not an exhaustive census</span></h1>
+<nav aria-label="Dashboard sections"><a href="#overview">Overview</a><a href="#model-list">Latest models</a></nav>
+<p id="status" role="status" class="muted">Loading public listings…</p>
+<div class="cards" id="overview">
 <div class="card"><div class="num" id="m">?</div><div class="muted">models</div></div>
 <div class="card"><div class="num" id="d">?</div><div class="muted">datasets</div></div>
 <div class="card"><div class="num" id="s">?</div><div class="muted">spaces</div></div>
 <div class="card"><div class="num" id="u">?</div><div class="muted">models updated 24h</div></div>
 </div>
-<table id="t"><thead><tr><th>model</th><th>likes</th><th>downloads</th><th>last modified</th></tr></thead><tbody></tbody></table>
+<h2 id="model-list">Latest modified models</h2><p class="table-help" id="table-help">Scroll the table sideways to see all columns.</p><div class="table-region" role="region" aria-label="Latest modified models table" aria-describedby="table-help" tabindex="0"><table id="t"><thead><tr><th scope="col">model</th><th scope="col">likes</th><th scope="col">downloads</th><th scope="col">last modified</th></tr></thead><tbody></tbody></table></div>
 <script>
-const ORG="SZLHOLDINGS";
-async function count(u){const r=await fetch(u);const j=await r.json();return Array.isArray(j)?j.length:0}
+const ORG="SZLHOLDINGS", LIMIT=1000, status=document.getElementById("status");
+const identity=/^SZLHOLDINGS\/[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/;
+async function listing(kind){
+  const u="https://huggingface.co/api/"+kind+"?author="+ORG+"&full=true&limit="+LIMIT;
+  const controller=new AbortController(), deadline=setTimeout(()=>controller.abort(),10000);
+  try{
+    const r=await fetch(u,{credentials:"omit",cache:"no-store",redirect:"error",signal:controller.signal});
+    if(!r.ok)throw Error("HTTP error");
+    if(!r.body || !r.body.getReader)throw Error("stream unavailable");
+    const reader=r.body.getReader(); let bytes=0, chunks=[];
+    try{while(true){const {done,value}=await reader.read();if(done)break;bytes+=value.byteLength;if(bytes>8*1024*1024)throw Error("listing too large");chunks.push(value);}}finally{reader.cancel().catch(()=>{});}
+    const blob=new Uint8Array(bytes);let i=0;for(const chunk of chunks){blob.set(chunk,i);i+=chunk.byteLength;}
+    const rows=JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(blob));
+    if(!Array.isArray(rows)||rows.length>=LIMIT||r.headers.get("Link"))throw Error("bounded listing unavailable or incomplete");
+    const seen=new Set(); for(const x of rows){if(!x||typeof x!=="object"||typeof x.id!=="string"||!identity.test(x.id)||x.private!==false||seen.has(x.id))throw Error("invalid or duplicate public identity");seen.add(x.id);}
+    return rows;
+  }finally{clearTimeout(deadline);}
+}
+// Date.parse rolls 30 February into March, so check the calendar day first.
+function stamp(x,now){
+  const p=typeof x==="string"&&x.length<=64&&/^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.exec(x);
+  if(!p||+p[3]>new Date(Date.UTC(+p[1],+p[2],0)).getUTCDate())return null;
+  const n=Date.parse(x);return Number.isFinite(n)&&n<=now?n:null;
+}
+function put(id,v){const n=document.getElementById(id);n.textContent=String(v);n.className=v==="UNKNOWN"?"num unknown":"num";}
+function cell(row,v){const td=document.createElement("td");td.textContent=String(v);row.appendChild(td);}
+function count(v){return Number.isSafeInteger(v)&&v>=0?v:"UNKNOWN";}
 (async()=>{
-const [m,d,s]=await Promise.all([count("https://huggingface.co/api/models?author="+ORG+"&limit=1000"),count("https://huggingface.co/api/datasets?author="+ORG+"&limit=1000"),count("https://huggingface.co/api/spaces?author="+ORG+"&limit=1000")]);
-document.getElementById("m").textContent=m;document.getElementById("d").textContent=d;document.getElementById("s").textContent=s;
-const list=await (await fetch("https://huggingface.co/api/models?author="+ORG+"&sort=lastModified&direction=-1&limit=15")).json();
-const day=Date.now()-864e5;document.getElementById("u").textContent=list.filter(x=>new Date(x.lastModified).getTime()>day).length;
-const tb=document.querySelector("#t tbody");
-for(const x of list){const tr=document.createElement("tr");tr.innerHTML="<td>"+x.id+"</td><td>"+(x.likes||0)+"</td><td>"+(x.downloads||0)+"</td><td>"+(x.lastModified||"").slice(0,10)+"</td>";tb.appendChild(tr)}
+  // Each listing stands alone: one failure is UNKNOWN, never zero, and does not hide the others.
+  const kinds=[["models","m"],["datasets","d"],["spaces","s"]];
+  const results=await Promise.allSettled(kinds.map(([kind])=>listing(kind)));
+  const now=Date.now(), failed=[];
+  results.forEach((r,i)=>{const ok=r.status==="fulfilled";put(kinds[i][1],ok?r.value.length:"UNKNOWN");if(!ok)failed.push(kinds[i][0]);});
+  const notes=[];
+  if(failed.length)notes.push((failed.length===kinds.length?"UNAVAILABLE: ":"PARTIAL: ")+failed.join(", ")+" could not be retrieved or failed validation.");
+  if(failed.length<kinds.length)notes.push("Observed "+new Date(now).toISOString()+", returned public records only; reload to refresh.");
+  if(results[0].status==="fulfilled"){
+    const rows=results[0].value;
+    const known=rows.map(row=>({row,t:stamp(row.lastModified,now)})).filter(x=>x.t!==null).sort((a,b)=>b.t-a.t);
+    const undated=rows.length-known.length;
+    // An undated model could be recent, so the 24h total is then not known.
+    put("u",undated?"UNKNOWN":known.filter(x=>x.t>now-864e5).length);
+    if(undated)notes.push(undated+" model(s) without a valid date are left out of the table and make the 24h count unknown.");
+    const body=document.querySelector("#t tbody");
+    for(const x of known.slice(0,15)){const tr=document.createElement("tr");cell(tr,x.row.id);cell(tr,count(x.row.likes));cell(tr,count(x.row.downloads));cell(tr,new Date(x.t).toISOString().slice(0,10));body.appendChild(tr);}
+    notes.push("Table shows up to 15 latest dated models.");
+  }else put("u","UNKNOWN");
+  status.textContent=notes.join(" ");
 })();
 </script></body></html>

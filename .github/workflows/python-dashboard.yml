@@ -23,3 +23,8 @@ jobs:
         run: |
           python -B -m unittest discover -s tests -p test_python_dashboard.py -v
           python -B -O -m unittest discover -s tests -p test_python_dashboard.py -q
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Run offline static page contract
+        run: node --test tests/dashboard.test.cjs
